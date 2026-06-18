@@ -1,0 +1,8 @@
+.venv/
+__pycache__/
+*.pyc
+.streamlit/secrets.toml
+.pytest_cache/
+data/genres/*
+!data/genres/.gitkeep
+frontend-dev.log
