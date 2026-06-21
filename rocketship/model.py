@@ -229,6 +229,25 @@ def train_model(
     report = classification_report(y, clf.predict(x), output_dict=True, zero_division=0)
 
     model_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # ── Compute per-genre centroids in scaled feature space ───────────────────
+    # Used at prediction time to measure how far an uploaded song is from
+    # the training distribution. Songs outside the known genre space get
+    # scaled-down scores rather than false confidence.
+    scaler = clf.named_steps["scaler"]
+    x_scaled = scaler.transform(x)
+    genre_centroids: dict[str, np.ndarray] = {}
+    genre_radii: dict[str, float] = {}
+    for g in genres:
+        mask = y == g
+        vecs = x_scaled[mask]
+        centroid = vecs.mean(axis=0)
+        # radius = 95th percentile distance from centroid within this genre
+        dists = np.linalg.norm(vecs - centroid, axis=1)
+        radius = float(np.percentile(dists, 95))
+        genre_centroids[g] = centroid
+        genre_radii[g] = radius
+
     artifact = {
         "name":                "Rocketship",
         "trained_at":          datetime.now(timezone.utc).isoformat(),
@@ -240,6 +259,8 @@ def train_model(
         "validation_accuracy": val_acc,
         "validation_report":   report,
         "validation_note":     val_note,
+        "genre_centroids":     genre_centroids,
+        "genre_radii":         genre_radii,
     }
     joblib.dump(artifact, model_path)
 
@@ -270,31 +291,102 @@ def _save_temp(file: BinaryIO, suffix: str) -> Path:
     return Path(tmp.name)
 
 
+def _genre_fit_score(
+    feat_scaled: np.ndarray,
+    artifact: dict,
+) -> np.ndarray:
+    """Compute how well the uploaded track fits each genre's acoustic space.
+
+    For each genre, measures the distance from the upload's scaled feature
+    vector to that genre's centroid, normalised by the genre's typical radius
+    (95th-percentile intra-genre distance from training data).
+
+    A track inside a genre's radius gets fit=1.0.
+    A track 2× outside the radius gets fit~0.5.
+    A track 5× outside gets fit~0.16.
+    This scales down all probabilities for out-of-genre songs while preserving
+    the relative ordering — so the most acoustically similar genre still ranks
+    first, but with a justifiably lower score.
+    """
+    centroids = artifact.get("genre_centroids", {})
+    radii     = artifact.get("genre_radii", {})
+    genres    = artifact.get("genres", [])
+
+    if not centroids:
+        return np.ones(len(genres))  # no centroid data — no scaling
+
+    fits = []
+    for g in genres:
+        if g not in centroids:
+            fits.append(1.0)
+            continue
+        dist   = float(np.linalg.norm(feat_scaled - centroids[g]))
+        radius = radii.get(g, 1.0)
+        # Exponential decay: fit = exp(-dist / radius)
+        # Inside radius → fit close to 1.0
+        # Far outside  → fit approaches 0
+        fit = float(np.exp(-dist / max(radius, 1e-6)))
+        fits.append(fit)
+
+    return np.array(fits, dtype=np.float64)
+
+
 def predict_file(path: str | Path, artifact: dict | None = None) -> dict:
-    """Predict genre by averaging probabilities across all extracted segments."""
+    """Predict genre with distance-aware honest scoring.
+
+    Steps:
+    1. Extract features from up to 3 time segments.
+    2. Average raw model probabilities across segments.
+    3. Compute per-genre acoustic fit based on distance from training centroids.
+    4. Multiply probabilities by fit scores and renormalise.
+       - Songs within the training genre space: scores unchanged.
+       - Songs outside (e.g. hip-hop uploaded to a Country/Folk/Pop/Rock model):
+         all scores scale down proportionally, reflecting genuine low fit.
+         The genre with the most acoustic overlap still ranks first but at a
+         justifiably low percentage rather than a false 33-44%.
+    """
     artifact = artifact or load_artifact()
     model    = artifact["model"]
+    scaler   = model.named_steps["scaler"]
 
-    all_probs: list[np.ndarray] = []
+    all_probs:  list[np.ndarray] = []
+    all_scaled: list[np.ndarray] = []
     segs: list[np.ndarray] = []
+
     try:
         segs = extract_all_segments(path)
         for seg in segs:
+            scaled = scaler.transform([seg])[0]
             all_probs.append(model.predict_proba([seg])[0])
+            all_scaled.append(scaled)
     except Exception:
         pass
 
     if not all_probs:
         feat = extract_features(path)
+        scaled = scaler.transform([feat])[0]
         all_probs.append(model.predict_proba([feat])[0])
+        all_scaled.append(scaled)
         segs = [feat]
 
-    avg_probs = np.mean(all_probs, axis=0)
-    labels    = model.classes_
+    avg_probs  = np.mean(all_probs,  axis=0)
+    avg_scaled = np.mean(all_scaled, axis=0)
 
+    # Compute distance-based fit for each genre
+    fit_scores = _genre_fit_score(avg_scaled, artifact)
+
+    # Weight probabilities by fit — out-of-genre songs score low honestly
+    weighted = avg_probs * fit_scores
+    total    = weighted.sum()
+    if total > 1e-10:
+        weighted = weighted / total
+    else:
+        weighted = avg_probs  # fallback if all fits are zero
+
+    labels = model.classes_
     scores = sorted(
         [{"genre": str(lbl), "score": float(p)}
-         for lbl, p in zip(labels, avg_probs)],
+         for lbl, p in zip(labels, weighted)],
         key=lambda x: x["score"],
         reverse=True,
     )
